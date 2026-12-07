@@ -703,6 +703,17 @@ changes (where available).
   each image's own as-shot multipliers, and need to be pasted again
   that way.
 
+- Color checker calibration in the color calibration module now uses
+  2nd-degree 3x6 root-polynomial color correction instead of a 3x3
+  linear matrix, reducing residual hue and saturation errors under
+  difficult lighting and sensor metamerism while remaining exposure
+  invariant. Regularization is chosen automatically via leave-one-out
+  cross-validation (reported alongside fit delta E and used for the
+  profile quality grade) and falls back to 3x3 when cross terms do not
+  improve generalization. The nine cross terms are exposed in a
+  collapsed "root-polynomial cross terms" section under color checker
+  calibration, and existing edits keep identical output.
+
 ## Bug Fixes
 
 - Fixed inaccurate delta E reports, overlay markers, and delta E
