@@ -269,13 +269,15 @@ static inline float4 _XYZ_adapt(const float4 lms, const float4 illuminant)
 }
 
 /* One pixel of _loop_switch() in channelmixerrgb.c, operation for operation.
-   RGB_to_LMS and MIX_to_XYZ come from _adaptation_matrices(). */
+   RGB_to_LMS, MIX_to_XYZ, and MIX_NL_to_XYZ come from _adaptation_matrices(). */
 static inline float4 _channelmixer(const float4 pix_in,
                                    const dt_adaptation_t kind,
                                    constant const float *const RGB_to_XYZ,
                                    constant const float *const XYZ_to_RGB,
                                    constant const float *const RGB_to_LMS,
                                    constant const float *const MIX_to_XYZ,
+                                   constant const float *const MIX_NL_to_XYZ,
+                                   const int has_nl,
                                    const float4 illuminant,
                                    const float4 saturation,
                                    const float4 lightness,
@@ -316,6 +318,17 @@ static inline float4 _channelmixer(const float4 pix_in,
 
   // Compute the 3D mix - this is a rotation + homothety of the vector base
   float4 XYZ = matrix_product_float4(LMS, MIX_to_XYZ);
+  if(has_nl)
+  {
+    const float c0 = fmax(LMS.x, 0.0f);
+    const float c1 = fmax(LMS.y, 0.0f);
+    const float c2 = fmax(LMS.z, 0.0f);
+    const float4 nl_terms = (float4)(sqrt_refined(c0 * c1),
+                                     sqrt_refined(c1 * c2),
+                                     sqrt_refined(c0 * c2),
+                                     0.0f);
+    XYZ += matrix_product_float4(nl_terms, MIX_NL_to_XYZ);
+  }
 
   /* FROM HERE WE ARE MANDATORILY IN XYZ */
 
@@ -373,6 +386,8 @@ name(read_only image2d_t in, write_only image2d_t out,                          
      constant const float *const XYZ_to_RGB,                                                 \
      constant const float *const RGB_to_LMS,                                                 \
      constant const float *const MIX_to_XYZ,                                                 \
+     constant const float *const MIX_NL_to_XYZ,                                              \
+     const int has_nl,                                                                       \
      const float4 illuminant,                                                                \
      const float4 saturation,                                                                \
      const float4 lightness,                                                                 \
@@ -385,7 +400,8 @@ name(read_only image2d_t in, write_only image2d_t out,                          
   if(x >= width || y >= height) return;                                                      \
   write_imagef(out, (int2)(x, y),                                                            \
                _channelmixer(Areadpixel(in, x, y), kind, RGB_to_XYZ, XYZ_to_RGB,             \
-                             RGB_to_LMS, MIX_to_XYZ, illuminant, saturation, lightness,      \
+                             RGB_to_LMS, MIX_to_XYZ, MIX_NL_to_XYZ, has_nl,                  \
+                             illuminant, saturation, lightness,                              \
                              grey, p, gamut, clip, apply_grey, version));                    \
 }
 

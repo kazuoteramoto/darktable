@@ -4349,6 +4349,13 @@
     <shortdescription>patch scale, safety margin</shortdescription>
   </dtconfig>
   <dtconfig>
+    <name>plugins/darkroom/channelmixerrgb/expand_rpcc</name>
+    <type>bool</type>
+    <default>false</default>
+    <shortdescription>whether to expand the root-polynomial cross terms</shortdescription>
+    <longdescription>store whether to show the root-polynomial cross terms in color calibration</longdescription>
+  </dtconfig>
+  <dtconfig>
     <name>plugins/darkroom/modulegroups_preset</name>
     <type>string</type>
     <default></default>

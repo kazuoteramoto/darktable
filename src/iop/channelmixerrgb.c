@@ -59,7 +59,6 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
-#include "gaussian_elimination.h"
 
 #include <assert.h>
 #include <gtk/gtk.h>
@@ -69,11 +68,11 @@
 #include <string.h>
 #include <time.h>
 
-DT_MODULE_INTROSPECTION(4, dt_iop_channelmixer_rgb_params_t)
+DT_MODULE_INTROSPECTION(5, dt_iop_channelmixer_rgb_params_t)
 
 #define CHANNEL_SIZE 4
-#define COLOR_MIN -2.0
-#define COLOR_MAX 2.0
+#define COLOR_MIN -8.0
+#define COLOR_MAX 8.0
 #define ILLUM_X_MAX 360.0
 #define ILLUM_Y_MAX 300.0
 #define LIGHTNESS_MAX 100.0
@@ -116,6 +115,13 @@ typedef struct dt_iop_channelmixer_rgb_params_t
   // relative to the processed image size
   gboolean checker_box_set;        // $DEFAULT: FALSE
   float checker_box[8];            // $DEFAULT: 0.0
+
+  /* params of v5 */
+  // 2nd-degree root-polynomial cross terms (sqrt(RG), sqrt(GB), sqrt(RB))
+  // in the active adaptation space; zero reduces to the standard 3x3 mix
+  float red_nl[CHANNEL_SIZE];      // $MIN: COLOR_MIN $MAX: COLOR_MAX $DEFAULT: 0.0
+  float green_nl[CHANNEL_SIZE];    // $MIN: COLOR_MIN $MAX: COLOR_MAX $DEFAULT: 0.0
+  float blue_nl[CHANNEL_SIZE];     // $MIN: COLOR_MIN $MAX: COLOR_MAX $DEFAULT: 0.0
 
   /* always add new params after this so we can import legacy params with memcpy on the common part of the struct */
 
@@ -178,15 +184,18 @@ typedef struct dt_iop_channelmixer_rgb_gui_data_t
   gboolean checker_ready;       // notify that a checker bounding box is ready to be used
   gboolean is_blending;         // it this instance blending?
   dt_colormatrix_t mix;
+  dt_colormatrix_t mix_nl;
 
   gboolean is_profiling_started;
   GtkWidget *checkers_list, *optimize, *safety, *label_delta_E, *button_profile, *button_validate, *button_commit;
+  GtkWidget *scale_red_nl[3], *scale_green_nl[3], *scale_blue_nl[3];
 
   float *delta_E_in;
 
   gchar *delta_E_label_text;
 
   dt_gui_collapsible_section_t cs;
+  dt_gui_collapsible_section_t cs_rpcc;
   dt_gui_collapsible_section_t csspot;
 
   GtkWidget *spot_settings, *spot_mode;
@@ -202,6 +211,7 @@ typedef struct dt_iop_channelmixer_rgb_gui_data_t
 typedef struct dt_iop_channelmixer_rbg_data_t
 {
   dt_colormatrix_t MIX;
+  dt_colormatrix_t MIX_NL;
   float DT_ALIGNED_PIXEL saturation[CHANNEL_SIZE];
   float DT_ALIGNED_PIXEL lightness[CHANNEL_SIZE];
   float DT_ALIGNED_PIXEL grey[CHANNEL_SIZE];
@@ -209,6 +219,7 @@ typedef struct dt_iop_channelmixer_rbg_data_t
   float p, gamut;
   gboolean apply_grey;
   gboolean clip;
+  gboolean has_nl;
   dt_adaptation_t adaptation;
   dt_illuminant_t illuminant_type;
   dt_iop_channelmixer_rgb_version_t version;
@@ -297,6 +308,33 @@ int legacy_params(dt_iop_module_t *self,
     /* always add new params after this so we can import legacy params with memcpy on the common part of the struct */
 
   } dt_iop_channelmixer_rgb_params_v3_t;
+
+  typedef struct dt_iop_channelmixer_rgb_params_v4_t
+  {
+    /* params of v1 and v2 */
+    float red[CHANNEL_SIZE];
+    float green[CHANNEL_SIZE];
+    float blue[CHANNEL_SIZE];
+    float saturation[CHANNEL_SIZE];
+    float lightness[CHANNEL_SIZE];
+    float grey[CHANNEL_SIZE];
+    gboolean normalize_R, normalize_G, normalize_B, normalize_sat, normalize_light, normalize_grey;
+    dt_illuminant_t illuminant;
+    dt_illuminant_fluo_t illum_fluo;
+    dt_illuminant_led_t illum_led;
+    dt_adaptation_t adaptation;
+    float x, y;
+    float temperature;
+    float gamut;
+    gboolean clip;
+
+    /* params of v3 */
+    dt_iop_channelmixer_rgb_version_t version;
+
+    /* params of v4 */
+    gboolean checker_box_set;
+    float checker_box[8];
+  } dt_iop_channelmixer_rgb_params_v4_t;
 
   if(old_version == 1)
   {
@@ -391,13 +429,24 @@ int legacy_params(dt_iop_module_t *self,
   if(old_version == 3)
   {
     // v4 appends the color checker box, unset for legacy edits
-    dt_iop_channelmixer_rgb_params_t *n = calloc(1, sizeof(dt_iop_channelmixer_rgb_params_t));
+    dt_iop_channelmixer_rgb_params_v4_t *n = calloc(1, sizeof(dt_iop_channelmixer_rgb_params_v4_t));
     memcpy(n, old_params, sizeof(dt_iop_channelmixer_rgb_params_v3_t));
     n->checker_box_set = FALSE;
 
     *new_params = n;
-    *new_params_size = sizeof(dt_iop_channelmixer_rgb_params_t);
+    *new_params_size = sizeof(dt_iop_channelmixer_rgb_params_v4_t);
     *new_version = 4;
+    return 0;
+  }
+  if(old_version == 4)
+  {
+    // v5 appends 2nd-degree root-polynomial cross terms, zeroed for legacy edits
+    dt_iop_channelmixer_rgb_params_t *n = calloc(1, sizeof(dt_iop_channelmixer_rgb_params_t));
+    memcpy(n, old_params, sizeof(dt_iop_channelmixer_rgb_params_v4_t));
+
+    *new_params = n;
+    *new_params_size = sizeof(dt_iop_channelmixer_rgb_params_t);
+    *new_version = 5;
     return 0;
   }
   return 1;
@@ -842,13 +891,17 @@ static inline void _luma_chroma(const dt_aligned_pixel_t input,
   }
 }
 
-/* The pipeline RGB to LMS matrix of the adaptation `kind` and the matrix from
-   the mixed LMS (or RGB) to XYZ, for the CPU loop and the OpenCL kernels */
+/* The pipeline RGB to LMS matrix of the adaptation `kind` and the matrices
+   from the mixed LMS (or RGB) linear and nonlinear cross terms to XYZ, for
+   the CPU loop and the OpenCL kernels */
 static void _adaptation_matrices(const dt_adaptation_t kind,
                                  const dt_colormatrix_t RGB_to_XYZ,
                                  const dt_colormatrix_t MIX,
+                                 const dt_colormatrix_t MIX_NL,
+                                 const gboolean has_nl,
                                  dt_colormatrix_t RGB_to_LMS,
-                                 dt_colormatrix_t MIX_to_XYZ)
+                                 dt_colormatrix_t MIX_to_XYZ,
+                                 dt_colormatrix_t MIX_NL_to_XYZ)
 {
   switch(kind)
   {
@@ -856,25 +909,29 @@ static void _adaptation_matrices(const dt_adaptation_t kind,
     case DT_ADAPTATION_LINEAR_BRADFORD:
       make_RGB_to_Bradford_LMS(RGB_to_XYZ, RGB_to_LMS);
       make_Bradford_LMS_to_XYZ(MIX, MIX_to_XYZ);
+      if(has_nl) make_Bradford_LMS_to_XYZ(MIX_NL, MIX_NL_to_XYZ);
       break;
     case DT_ADAPTATION_CAT16:
       make_RGB_to_CAT16_LMS(RGB_to_XYZ, RGB_to_LMS);
       make_CAT16_LMS_to_XYZ(MIX, MIX_to_XYZ);
+      if(has_nl) make_CAT16_LMS_to_XYZ(MIX_NL, MIX_NL_to_XYZ);
       break;
     case DT_ADAPTATION_XYZ:
       dt_colormatrix_copy(RGB_to_LMS, RGB_to_XYZ);
       dt_colormatrix_copy(MIX_to_XYZ, MIX);
+      if(has_nl) dt_colormatrix_copy(MIX_NL_to_XYZ, MIX_NL);
       break;
     case DT_ADAPTATION_RGB:
     case DT_ADAPTATION_LAST:
     default:
       // RGB_to_LMS not applied, since we are not adapting WB
       dt_colormatrix_mul(MIX_to_XYZ, RGB_to_XYZ, MIX);
+      if(has_nl) dt_colormatrix_mul(MIX_NL_to_XYZ, RGB_to_XYZ, MIX_NL);
       break;
   }
 }
 
-DT_OMP_DECLARE_SIMD(aligned(in, out, XYZ_to_RGB, RGB_to_XYZ, MIX : 64) aligned(illuminant, saturation, lightness, grey:16))
+DT_OMP_DECLARE_SIMD(aligned(in, out, XYZ_to_RGB, RGB_to_XYZ, MIX, MIX_NL : 64) aligned(illuminant, saturation, lightness, grey:16))
 static inline void _loop_switch(const float *const restrict in,
                                 float *const restrict out,
                                 const size_t width,
@@ -883,6 +940,8 @@ static inline void _loop_switch(const float *const restrict in,
                                 const dt_colormatrix_t XYZ_to_RGB,
                                 const dt_colormatrix_t RGB_to_XYZ,
                                 const dt_colormatrix_t MIX,
+                                const dt_colormatrix_t MIX_NL,
+                                const gboolean has_nl,
                                 const dt_aligned_pixel_t illuminant,
                                 const dt_aligned_pixel_t saturation,
                                 const dt_aligned_pixel_t lightness,
@@ -896,7 +955,8 @@ static inline void _loop_switch(const float *const restrict in,
 {
   dt_colormatrix_t RGB_to_LMS = { { 0.0f, 0.0f, 0.0f, 0.0f } };
   dt_colormatrix_t MIX_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  _adaptation_matrices(kind, RGB_to_XYZ, MIX, RGB_to_LMS, MIX_to_XYZ);
+  dt_colormatrix_t MIX_NL_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+  _adaptation_matrices(kind, RGB_to_XYZ, MIX, MIX_NL, has_nl, RGB_to_LMS, MIX_to_XYZ, MIX_NL_to_XYZ);
   const float minval = clip ? 0.0f : -FLT_MAX;
   const dt_aligned_pixel_t min_value = { minval, minval, minval, minval };
 
@@ -906,6 +966,9 @@ static inline void _loop_switch(const float *const restrict in,
   dt_colormatrix_transpose(RGB_to_LMS_trans, RGB_to_LMS);
   dt_colormatrix_t MIX_to_XYZ_trans;
   dt_colormatrix_transpose(MIX_to_XYZ_trans, MIX_to_XYZ);
+  dt_colormatrix_t MIX_NL_to_XYZ_trans = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+  if(has_nl)
+    dt_colormatrix_transpose(MIX_NL_to_XYZ_trans, MIX_NL_to_XYZ);
   dt_colormatrix_t XYZ_to_RGB_trans;
   dt_colormatrix_transpose(XYZ_to_RGB_trans, XYZ_to_RGB);
 
@@ -977,6 +1040,19 @@ static inline void _loop_switch(const float *const restrict in,
 
     // Compute the 3D mix - this is a rotation + homothety of the vector base
     dt_apply_transposed_color_matrix(temp_two, MIX_to_XYZ_trans, temp_one);
+
+    if(has_nl)
+    {
+      // clamp negative channels at zero so root cross terms stay finite and C0-continuous
+      const float c0 = fmaxf(temp_two[0], 0.0f);
+      const float c1 = fmaxf(temp_two[1], 0.0f);
+      const float c2 = fmaxf(temp_two[2], 0.0f);
+      const dt_aligned_pixel_t nl_terms = { sqrtf(c0 * c1), sqrtf(c1 * c2), sqrtf(c0 * c2), 0.0f };
+      dt_aligned_pixel_t nl_xyz;
+      dt_apply_transposed_color_matrix(nl_terms, MIX_NL_to_XYZ_trans, nl_xyz);
+      for_three_channels(c)
+        temp_one[c] += nl_xyz[c];
+    }
 
     /* FROM HERE WE ARE MANDATORILY IN XYZ - DATA IS IN temp_one */
 
@@ -1375,6 +1451,87 @@ static void _check_if_close_to_daylight(const float x,
   if(adaptation) *adaptation = DT_ADAPTATION_CAT16;
 }
 
+static inline float _ciede2000_pair(const float Lab_ref[3], const float Lab_test[3])
+{
+  // Compute delta E 2000 to make your computer heat
+  // ref: https://en.wikipedia.org/wiki/Color_difference#CIEDE2000
+  const float DL = Lab_test[0] - Lab_ref[0];
+  const float L_avg = (Lab_ref[0] + Lab_test[0]) / 2.f;
+  const float C_ref = dt_fast_hypotf(Lab_ref[1], Lab_ref[2]);
+  const float C_test = dt_fast_hypotf(Lab_test[1], Lab_test[2]);
+  const float C_avg = (C_ref + C_test) / 2.f;
+  const float C_avg_2 = C_avg * C_avg;
+  const float C_avg_7 = C_avg_2 * C_avg_2 * C_avg_2 * C_avg;
+  // 25⁷ = 6103515625
+  const float C_avg_7_ratio_sqrt = sqrtf(C_avg_7 / (C_avg_7 + 6103515625.f));
+  const float a_ref_prime = Lab_ref[1] * (1.f + 0.5f * (1.f - C_avg_7_ratio_sqrt));
+  const float a_test_prime = Lab_test[1] * (1.f + 0.5f * (1.f - C_avg_7_ratio_sqrt));
+  const float C_ref_prime = dt_fast_hypotf(a_ref_prime, Lab_ref[2]);
+  const float C_test_prime = dt_fast_hypotf(a_test_prime, Lab_test[2]);
+  const float DC_prime = C_test_prime - C_ref_prime;
+  const float C_avg_prime = (C_ref_prime + C_test_prime) / 2.f;
+  float h_ref_prime = atan2f(Lab_ref[2], a_ref_prime);
+  float h_test_prime = atan2f(Lab_test[2], a_test_prime);
+
+  // Comply with recommendations, h = 0° where C = 0 by convention
+  if(C_ref_prime == 0.f) h_ref_prime = 0.f;
+  if(C_test_prime == 0.f) h_test_prime = 0.f;
+
+  // Get the hue angles from [-pi ; pi] back to [0 ; 2 pi],
+  // again, to comply with specifications
+  if(h_ref_prime < 0.f) h_ref_prime += DT_2PI_F;
+  if(h_test_prime < 0.f) h_test_prime += DT_2PI_F;
+
+  // Convert to degrees, again to comply with specs
+  h_ref_prime = rad2degf(h_ref_prime);
+  h_test_prime = rad2degf(h_test_prime);
+
+  float Dh_prime = h_test_prime - h_ref_prime;
+  const float Dh_prime_abs = fabsf(Dh_prime);
+  if(C_test_prime == 0.f || C_ref_prime == 0.f)
+    Dh_prime = 0.f;
+  else if(Dh_prime_abs <= 180.f)
+    ;
+  else if(Dh_prime_abs > 180.f && (h_test_prime <= h_ref_prime))
+    Dh_prime += 360.f;
+  else if(Dh_prime_abs > 180.f && (h_test_prime > h_ref_prime))
+    Dh_prime -= 360.f;
+
+  const float DH_prime =
+    2.f * sqrtf(C_test_prime * C_ref_prime) * sinf(deg2radf(Dh_prime) / 2.f);
+
+  float H_avg_prime = h_ref_prime + h_test_prime;
+  if(C_test_prime == 0.f || C_ref_prime == 0.f)
+    ;
+  else if(Dh_prime_abs <= 180.f)
+    H_avg_prime /= 2.f;
+  else if(Dh_prime_abs > 180.f && (H_avg_prime < 360.f))
+    H_avg_prime = (H_avg_prime + 360.f) / 2.f;
+  else if(Dh_prime_abs > 180.f && (H_avg_prime >= 360.f))
+    H_avg_prime = (H_avg_prime - 360.f) / 2.f;
+
+  const float T = 1.f
+                  - 0.17f * cosf(deg2radf(H_avg_prime - 30))
+                  + 0.24f * cosf(2.f * deg2radf(H_avg_prime))
+                  + 0.32f * cosf(3.f * deg2radf(H_avg_prime) + deg2radf(6.f))
+                  - 0.20f * cosf(4.f * deg2radf(H_avg_prime) - deg2radf(63.f));
+
+  const float S_L = 1.f + (0.015f * sqf(L_avg - 50.f)) / sqrtf(20.f + sqf(L_avg - 50.f));
+  const float S_C = 1.f + 0.045f * C_avg_prime;
+  const float S_H = 1.f + 0.015f * C_avg_prime * T;
+  const float C_avg_prime_2 = C_avg_prime * C_avg_prime;
+  const float C_avg_prime_7 = C_avg_prime_2 * C_avg_prime_2 * C_avg_prime_2 * C_avg_prime;
+  const float C_avg_prime_7_ratio_sqrt =
+    sqrtf(C_avg_prime_7 / (C_avg_prime_7 + 6103515625.f));
+  const float R_T = -2.f * C_avg_prime_7_ratio_sqrt
+                    * sinf(deg2radf(60.f) * expf(-sqf((H_avg_prime - 275.f) / 25.f)));
+
+  // roll the drum, here goes the Delta E, finally…
+  const float val = sqf(DL / S_L) + sqf(DC_prime / S_C) + sqf(DH_prime / S_H)
+                    + R_T * (DC_prime / S_C) * (DH_prime / S_H);
+  return sqrtf(fmaxf(val, 0.f));
+}
+
 static inline void _compute_patches_delta_E(const float *const restrict patches,
                                             const dt_color_checker_t *const checker,
                                             float *const restrict delta_E,
@@ -1397,86 +1554,7 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
     dt_XYZ_to_Lab(XYZ_test, Lab_test);
 
     const float *const restrict Lab_ref = checker->values[k].Lab;
-
-    // Compute delta E 2000 to make your computer heat
-    // ref: https://en.wikipedia.org/wiki/Color_difference#CIEDE2000
-    const float DL = Lab_test[0] - Lab_ref[0];
-    const float L_avg = (Lab_ref[0] + Lab_test[0]) / 2.f;
-    const float C_ref = dt_fast_hypotf(Lab_ref[1], Lab_ref[2]);
-    const float C_test = dt_fast_hypotf(Lab_test[1], Lab_test[2]);
-    const float C_avg = (C_ref + C_test) / 2.f;
-    const float C_avg_2 = C_avg * C_avg;
-    const float C_avg_7 = C_avg_2 * C_avg_2 * C_avg_2 * C_avg;
-    // 25⁷ = 6103515625
-    const float C_avg_7_ratio_sqrt = sqrtf(C_avg_7 / (C_avg_7 + 6103515625.f));
-    const float a_ref_prime = Lab_ref[1] * (1.f + 0.5f * (1.f - C_avg_7_ratio_sqrt));
-    const float a_test_prime = Lab_test[1] * (1.f + 0.5f * (1.f - C_avg_7_ratio_sqrt));
-    const float C_ref_prime = dt_fast_hypotf(a_ref_prime, Lab_ref[2]);
-    const float C_test_prime = dt_fast_hypotf(a_test_prime, Lab_test[2]);
-    const float DC_prime = C_test_prime - C_ref_prime;
-    const float C_avg_prime = (C_ref_prime + C_test_prime) / 2.f;
-    float h_ref_prime = atan2f(Lab_ref[2], a_ref_prime);
-    float h_test_prime = atan2f(Lab_test[2], a_test_prime);
-
-    // Comply with recommendations, h = 0° where C = 0 by convention
-    if(C_ref_prime == 0.f) h_ref_prime = 0.f;
-    if(C_test_prime == 0.f) h_test_prime = 0.f;
-
-    // Get the hue angles from [-pi ; pi] back to [0 ; 2 pi],
-    // again, to comply with specifications
-    if(h_ref_prime < 0.f) h_ref_prime += DT_2PI_F;
-    if(h_test_prime < 0.f) h_test_prime += DT_2PI_F;
-
-    // Convert to degrees, again to comply with specs
-    h_ref_prime = rad2degf(h_ref_prime);
-    h_test_prime = rad2degf(h_test_prime);
-
-    float Dh_prime = h_test_prime - h_ref_prime;
-    const float Dh_prime_abs = fabsf(Dh_prime);
-    if(C_test_prime == 0.f || C_ref_prime == 0.f)
-      Dh_prime = 0.f;
-    else if(Dh_prime_abs <= 180.f)
-      ;
-    else if(Dh_prime_abs > 180.f && (h_test_prime <= h_ref_prime))
-      Dh_prime += 360.f;
-    else if(Dh_prime_abs > 180.f && (h_test_prime > h_ref_prime))
-      Dh_prime -= 360.f;
-
-    const float DH_prime =
-      2.f * sqrtf(C_test_prime * C_ref_prime) * sinf(deg2radf(Dh_prime) / 2.f);
-
-    float H_avg_prime = h_ref_prime + h_test_prime;
-    if(C_test_prime == 0.f || C_ref_prime == 0.f)
-      ;
-    else if(Dh_prime_abs <= 180.f)
-      H_avg_prime /= 2.f;
-    else if(Dh_prime_abs > 180.f && (H_avg_prime < 360.f))
-      H_avg_prime = (H_avg_prime + 360.f) / 2.f;
-    else if(Dh_prime_abs > 180.f && (H_avg_prime >= 360.f))
-      H_avg_prime = (H_avg_prime - 360.f) / 2.f;
-
-    const float T = 1.f
-                    - 0.17f * cosf(deg2radf(H_avg_prime - 30))
-                    + 0.24f * cosf(2.f * deg2radf(H_avg_prime))
-                    + 0.32f * cosf(3.f * deg2radf(H_avg_prime) + deg2radf(6.f))
-                    - 0.20f * cosf(4.f * deg2radf(H_avg_prime) - deg2radf(63.f));
-
-    const float S_L = 1.f + (0.015f * sqf(L_avg - 50.f)) / sqrtf(20.f + sqf(L_avg - 50.f));
-    const float S_C = 1.f + 0.045f * C_avg_prime;
-    const float S_H = 1.f + 0.015f * C_avg_prime * T;
-    const float C_avg_prime_2 = C_avg_prime * C_avg_prime;
-    const float C_avg_prime_7 = C_avg_prime_2 * C_avg_prime_2 * C_avg_prime_2 * C_avg_prime;
-    const float C_avg_prime_7_ratio_sqrt =
-      sqrtf(C_avg_prime_7 / (C_avg_prime_7 + 6103515625.f));
-    const float R_T = -2.f * C_avg_prime_7_ratio_sqrt
-                      * sinf(deg2radf(60.f) * expf(-sqf((H_avg_prime - 275.f) / 25.f)));
-
-    // roll the drum, here goes the Delta E, finally…
-    const float DE = sqrtf(sqf(DL / S_L) + sqf(DC_prime / S_C) + sqf(DH_prime / S_H)
-                           + R_T * (DC_prime / S_C) * (DH_prime / S_H));
-
-    // Delta E 1976 for reference :
-    //float DE = sqrtf(sqf(Lab_test[0] - Lab_ref[0]) + sqf(Lab_test[1] - Lab_ref[1]) + sqf(Lab_test[2] - Lab_ref[2]));
+    const float DE = _ciede2000_pair(Lab_ref, Lab_test);
 
     //fprintf(stdout, "patch %s : Lab ref \t= \t%.3f \t%.3f \t%.3f \n", checker->values[k].name, Lab_ref[0], Lab_ref[1], Lab_ref[2]);
     //fprintf(stdout, "patch %s : Lab mes \t= \t%.3f \t%.3f \t%.3f \n", checker->values[k].name, Lab_test[0], Lab_test[1], Lab_test[2]);
@@ -1816,6 +1894,381 @@ static const extraction_result_t _extract_patches(const float *const restrict in
   return result;
 }
 
+static inline void _rpcc_apply_3x6(const dt_aligned_pixel_t in,
+                                   const dt_colormatrix_t mix,
+                                   const dt_colormatrix_t mix_nl,
+                                   const gboolean has_nl,
+                                   dt_aligned_pixel_t out)
+{
+  dot_product(in, mix, out);
+  if(has_nl)
+  {
+    const float c0 = fmaxf(in[0], 0.0f);
+    const float c1 = fmaxf(in[1], 0.0f);
+    const float c2 = fmaxf(in[2], 0.0f);
+    const dt_aligned_pixel_t nl_terms = { sqrtf(c0 * c1), sqrtf(c1 * c2), sqrtf(c0 * c2), 0.0f };
+    dt_aligned_pixel_t nl_out;
+    dot_product(nl_terms, mix_nl, nl_out);
+    for_three_channels(c)
+      out[c] += nl_out[c];
+  }
+}
+
+static gboolean _invert_small_matrix(const double *const A,
+                                     double *const A_inv,
+                                     const int n,
+                                     const double pivot_tol)
+{
+  double aug[6][12];
+  for(int i = 0; i < n; i++)
+  {
+    for(int j = 0; j < n; j++)
+    {
+      aug[i][j] = A[i * n + j];
+      aug[i][n + j] = (i == j) ? 1.0 : 0.0;
+    }
+  }
+  for(int k = 0; k < n; k++)
+  {
+    int piv = k;
+    double best = fabs(aug[k][k]);
+    for(int i = k + 1; i < n; i++)
+    {
+      const double v = fabs(aug[i][k]);
+      if(v > best)
+      {
+        best = v;
+        piv = i;
+      }
+    }
+    if(!(best >= pivot_tol)) return FALSE;
+    if(piv != k)
+    {
+      for(int j = 0; j < 2 * n; j++)
+      {
+        const double tmp = aug[k][j];
+        aug[k][j] = aug[piv][j];
+        aug[piv][j] = tmp;
+      }
+    }
+    const double inv_diag = 1.0 / aug[k][k];
+    for(int j = 0; j < 2 * n; j++)
+      aug[k][j] *= inv_diag;
+    for(int i = 0; i < n; i++)
+    {
+      if(i == k) continue;
+      const double factor = aug[i][k];
+      if(factor != 0.0)
+      {
+        for(int j = 0; j < 2 * n; j++)
+          aug[i][j] -= factor * aug[k][j];
+      }
+    }
+  }
+  for(int i = 0; i < n; i++)
+    for(int j = 0; j < n; j++)
+      A_inv[i * n + j] = aug[i][n + j];
+  return TRUE;
+}
+
+static gboolean _invert_with_jitter(const double *const A,
+                                    double *const A_inv,
+                                    const int n,
+                                    const double scale_ref)
+{
+  const double pivot_tol = 1e-12 * scale_ref;
+  if(_invert_small_matrix(A, A_inv, n, pivot_tol)) return TRUE;
+  double reg[36];
+  memcpy(reg, A, sizeof(double) * n * n);
+  const double eps = 1e-10 * scale_ref;
+  for(int i = 0; i < n; i++) reg[i * n + i] += eps;
+  return _invert_small_matrix(reg, A_inv, n, pivot_tol);
+}
+
+static gboolean _solve_rpcc_loo(const float *const restrict patches,
+                                const dt_color_checker_t *const checker,
+                                const dt_solving_strategy_t optimization,
+                                const float *const restrict delta_E_in,
+                                const dt_adaptation_t kind,
+                                dt_colormatrix_t mix,
+                                dt_colormatrix_t mix_nl,
+                                gboolean *const has_nl,
+                                float *const loo_avg_dE,
+                                float *const loo_max_dE,
+                                double *const best_lam_out)
+{
+  const size_t N = checker->patches;
+  double *const restrict X = dt_alloc_align_double(N * 6);
+  double *const restrict Y_ref = dt_alloc_align_double(N * 3);
+  double *const restrict w_sq = dt_alloc_align_double(N);
+  if(!X || !Y_ref || !w_sq)
+  {
+    if(X) dt_free_align(X);
+    if(Y_ref) dt_free_align(Y_ref);
+    if(w_sq) dt_free_align(w_sq);
+    for(int r = 0; r < 3; r++)
+    {
+      for(int c = 0; c < 3; c++)
+      {
+        mix[r][c] = (r == c) ? 1.0f : 0.0f;
+        mix_nl[r][c] = 0.0f;
+      }
+      mix[r][3] = 0.0f;
+      mix_nl[r][3] = 0.0f;
+    }
+    *has_nl = FALSE;
+    *loo_avg_dE = 0.f;
+    *loo_max_dE = 0.f;
+    *best_lam_out = -1.0;
+    return FALSE;
+  }
+
+  double G[36] = { 0.0 };
+  double B[3][6] = { { 0.0 } };
+  double w_sum = 0.0;
+
+  for(size_t k = 0; k < N; k++)
+  {
+    const float *const sample = patches + k * 4;
+    dt_aligned_pixel_t LMS_test;
+    convert_any_XYZ_to_LMS(sample, LMS_test, kind);
+
+    const float *const reference = checker->values[k].Lab;
+    dt_aligned_pixel_t XYZ_ref, LMS_ref;
+    dt_Lab_to_XYZ(reference, XYZ_ref);
+    convert_any_XYZ_to_LMS(XYZ_ref, LMS_ref, kind);
+
+    float w = 1.f;
+    if(optimization == DT_SOLVE_OPTIMIZE_NONE)
+      w = sqrtf(1.f / (float)N);
+    else if(optimization == DT_SOLVE_OPTIMIZE_HIGH_SAT)
+      w = sqrtf(hypotf(reference[1] / 128.f, reference[2] / 128.f));
+    else if(optimization == DT_SOLVE_OPTIMIZE_LOW_SAT)
+      w = sqrtf(fmaxf(0.f, 1.f - hypotf(reference[1] / 128.f, reference[2] / 128.f)));
+    else if(optimization == DT_SOLVE_OPTIMIZE_SKIN)
+    {
+      // average skin hue angle is 1.0 rad, hue range is [0.75 ; 1.25]
+      const float ref_hue = 1.f;
+      GET_WEIGHT;
+    }
+    else if(optimization == DT_SOLVE_OPTIMIZE_FOLIAGE)
+    {
+      // average foliage hue angle is 2.23 rad, hue range is [1.94 ; 2.44]
+      const float ref_hue = 2.23f;
+      GET_WEIGHT;
+    }
+    else if(optimization == DT_SOLVE_OPTIMIZE_SKY)
+    {
+      // average sky/water hue angle is -1.93 rad, hue range is [-1.64 ; -2.41]
+      const float ref_hue = -1.93f;
+      GET_WEIGHT;
+    }
+    else if(optimization == DT_SOLVE_OPTIMIZE_AVG_DELTA_E)
+      w = sqrtf(sqrtf(1.f / fmaxf(1e-6f, delta_E_in[k])));
+    else if(optimization == DT_SOLVE_OPTIMIZE_MAX_DELTA_E)
+      w = sqrtf(sqrtf(fmaxf(0.f, delta_E_in[k])));
+
+    const double wk2 = (double)w * (double)w;
+    w_sq[k] = wk2;
+    w_sum += wk2;
+
+    const double c0 = LMS_test[0];
+    const double c1 = LMS_test[1];
+    const double c2 = LMS_test[2];
+    const double p0 = c0 > 0.0 ? c0 : 0.0;
+    const double p1 = c1 > 0.0 ? c1 : 0.0;
+    const double p2 = c2 > 0.0 ? c2 : 0.0;
+
+    X[k * 6 + 0] = c0;
+    X[k * 6 + 1] = c1;
+    X[k * 6 + 2] = c2;
+    X[k * 6 + 3] = sqrt(p0 * p1);
+    X[k * 6 + 4] = sqrt(p1 * p2);
+    X[k * 6 + 5] = sqrt(p0 * p2);
+
+    for(int ch = 0; ch < 3; ch++)
+    {
+      Y_ref[k * 3 + ch] = LMS_ref[ch];
+      for(int j = 0; j < 6; j++)
+        B[ch][j] += wk2 * Y_ref[k * 3 + ch] * X[k * 6 + j];
+    }
+    for(int i = 0; i < 6; i++)
+      for(int j = 0; j < 6; j++)
+        G[i * 6 + j] += wk2 * X[k * 6 + i] * X[k * 6 + j];
+  }
+
+  double trace_g = 0.0;
+  for(int i = 0; i < 6; i++) trace_g += G[i * 6 + i];
+  const double scale_ref = fmax(1e-12, trace_g / 6.0);
+  if(w_sum < 1e-12) w_sum = 1.0;
+
+  static const double lam_grid[] = {
+    -1.0, 10.0, 3.0, 1.0, 3e-1, 1e-1, 3e-2, 1e-2,
+    3e-3, 1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 1e-6, 0.0
+  };
+  // in DT_ADAPTATION_RGB, patch fitting uses XYZ pass-through while the pixel
+  // loop operates in pipeline RGB; root cross terms are not basis-invariant
+  const int n_cands = (kind == DT_ADAPTATION_RGB || kind == DT_ADAPTATION_LAST)
+                      ? 1
+                      : (int)(sizeof(lam_grid) / sizeof(lam_grid[0]));
+
+  gboolean found = FALSE;
+  double best_score = DBL_MAX;
+  double best_lam = -1.0;
+  double best_beta[3][6] = { { 0.0 } };
+  best_beta[0][0] = best_beta[1][1] = best_beta[2][2] = 1.0;
+  float best_avg = FLT_MAX;
+  float best_max = FLT_MAX;
+
+  for(int cidx = 0; cidx < n_cands; cidx++)
+  {
+    const double lam = lam_grid[cidx];
+    const int dim = (lam < 0.0) ? 3 : 6;
+    const double lam_scaled = (lam < 0.0) ? 0.0 : lam * scale_ref;
+
+    double A_reg[36] = { 0.0 };
+    for(int i = 0; i < dim; i++)
+      for(int j = 0; j < dim; j++)
+        A_reg[i * dim + j] = G[i * 6 + j];
+    if(dim == 6)
+    {
+      for(int i = 3; i < 6; i++)
+        A_reg[i * 6 + i] += lam_scaled;
+    }
+
+    double A_inv[36];
+    if(!_invert_with_jitter(A_reg, A_inv, dim, scale_ref)) continue;
+
+    double beta[3][6] = { { 0.0 } };
+    for(int ch = 0; ch < 3; ch++)
+      for(int i = 0; i < dim; i++)
+        for(int j = 0; j < dim; j++)
+          beta[ch][i] += A_inv[i * dim + j] * B[ch][j];
+
+    gboolean in_bounds = TRUE;
+    for(int ch = 0; ch < 3 && in_bounds; ch++)
+    {
+      for(int i = 0; i < dim; i++)
+      {
+        if(!(beta[ch][i] >= COLOR_MIN && beta[ch][i] <= COLOR_MAX))
+        {
+          in_bounds = FALSE;
+          break;
+        }
+      }
+    }
+    if(!in_bounds) continue;
+
+    double weighted_sum = 0.0;
+    float avg_de = 0.f;
+    float max_de = 0.f;
+    gboolean candidate_valid = TRUE;
+
+    for(size_t k = 0; k < N; k++)
+    {
+      const double *const xk = &X[k * 6];
+      const double wk2 = w_sq[k];
+      double h_kk = 0.0;
+      for(int i = 0; i < dim; i++)
+      {
+        double row_dot = 0.0;
+        for(int j = 0; j < dim; j++)
+          row_dot += A_inv[i * dim + j] * xk[j];
+        h_kk += xk[i] * row_dot;
+      }
+      h_kk *= wk2;
+      const double denom = 1.0 - h_kk;
+
+      dt_aligned_pixel_t pred_lms = { 0.f, 0.f, 0.f, 0.f };
+      if(denom > 1e-9)
+      {
+        for(int ch = 0; ch < 3; ch++)
+        {
+          double yhat = 0.0;
+          for(int j = 0; j < dim; j++) yhat += beta[ch][j] * xk[j];
+          const double yk = Y_ref[k * 3 + ch];
+          pred_lms[ch] = (float)(yk - (yk - yhat) / denom);
+        }
+      }
+      else
+      {
+        // explicit rank-1 downdate fallback when leverage approaches 1
+        double A_sub[36];
+        for(int i = 0; i < dim; i++)
+          for(int j = 0; j < dim; j++)
+            A_sub[i * dim + j] = A_reg[i * dim + j] - wk2 * xk[i] * xk[j];
+        double A_sub_inv[36];
+        if(!_invert_with_jitter(A_sub, A_sub_inv, dim, scale_ref))
+        {
+          candidate_valid = FALSE;
+          break;
+        }
+        for(int ch = 0; ch < 3; ch++)
+        {
+          double b_sub[6];
+          for(int j = 0; j < dim; j++)
+            b_sub[j] = B[ch][j] - wk2 * Y_ref[k * 3 + ch] * xk[j];
+          double p_val = 0.0;
+          for(int i = 0; i < dim; i++)
+            for(int j = 0; j < dim; j++)
+              p_val += xk[i] * A_sub_inv[i * dim + j] * b_sub[j];
+          pred_lms[ch] = (float)p_val;
+        }
+      }
+
+      dt_aligned_pixel_t pred_xyz, pred_lab;
+      convert_any_LMS_to_XYZ(pred_lms, pred_xyz, kind);
+      dt_XYZ_to_Lab(pred_xyz, pred_lab);
+      const float de = _ciede2000_pair(checker->values[k].Lab, pred_lab);
+      if(!dt_isfinite(de))
+      {
+        candidate_valid = FALSE;
+        break;
+      }
+      weighted_sum += wk2 * (double)de;
+      avg_de += de / (float)N;
+      if(de > max_de) max_de = de;
+    }
+
+    if(!candidate_valid) continue;
+
+    const double score = (optimization == DT_SOLVE_OPTIMIZE_MAX_DELTA_E)
+                         ? (double)max_de
+                         : (weighted_sum / w_sum);
+    if(score < best_score - 1e-12)
+    {
+      found = TRUE;
+      best_score = score;
+      best_lam = lam;
+      best_avg = avg_de;
+      best_max = max_de;
+      memcpy(best_beta, beta, sizeof(best_beta));
+    }
+  }
+
+  for(int r = 0; r < 3; r++)
+  {
+    for(int c = 0; c < 3; c++)
+    {
+      mix[r][c] = CLAMP((float)best_beta[r][c], (float)COLOR_MIN, (float)COLOR_MAX);
+      mix_nl[r][c] = (best_lam < 0.0) ? 0.0f
+                     : CLAMP((float)best_beta[r][3 + c], (float)COLOR_MIN, (float)COLOR_MAX);
+    }
+    mix[r][3] = 0.0f;
+    mix_nl[r][3] = 0.0f;
+  }
+
+  *has_nl = found && (best_lam >= 0.0);
+  *loo_avg_dE = found ? best_avg : 0.f;
+  *loo_max_dE = found ? best_max : 0.f;
+  *best_lam_out = best_lam;
+
+  dt_free_align(w_sq);
+  dt_free_align(Y_ref);
+  dt_free_align(X);
+  return found;
+}
+
 static void _extract_color_checker(const float *const restrict in,
                                    float *const restrict out,
                                    const dt_iop_roi_t *const roi_in,
@@ -1946,98 +2399,16 @@ static void _extract_color_checker(const float *const restrict in,
   _compute_patches_delta_E(patches, g->checker, g->delta_E_in,
                           &post_wb_delta_E, &post_wb_max_delta_E);
 
-  /* Compute the matrix of mix */
-  double *const restrict Y = dt_alloc_align_double(g->checker->patches * 3);
-  double *const restrict A = dt_alloc_align_double(g->checker->patches * 3 * 9);
+  // compute the 3x6 RPCC mix with selective ridge and LOO-CV
+  gboolean has_nl = FALSE;
+  float loo_delta_E = 0.f;
+  float loo_max_delta_E = 0.f;
+  double best_lam = -1.0;
+  const gboolean solved =
+    _solve_rpcc_loo(patches, g->checker, g->optimization, g->delta_E_in, kind,
+                    g->mix, g->mix_nl, &has_nl, &loo_delta_E, &loo_max_delta_E, &best_lam);
 
-  for(size_t k = 0; k < g->checker->patches; k++)
-  {
-    float *const sample = patches + k * 4;
-    dt_aligned_pixel_t LMS_test;
-    convert_any_XYZ_to_LMS(sample, LMS_test, kind);
-
-    float *const reference = g->checker->values[k].Lab;
-    dt_aligned_pixel_t XYZ_ref, LMS_ref;
-    dt_Lab_to_XYZ(reference, XYZ_ref);
-    convert_any_XYZ_to_LMS(XYZ_ref, LMS_ref, kind);
-
-    // get the optimization weights
-    float w = 1.f;
-    if(g->optimization == DT_SOLVE_OPTIMIZE_NONE)
-      w = sqrtf(1.f / (float)g->checker->patches);
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_HIGH_SAT)
-      w = sqrtf(hypotf(reference[1] / 128.f, reference[2] / 128.f));
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_LOW_SAT)
-      w = sqrtf(1.f - hypotf(reference[1] / 128.f, reference[2] / 128.f));
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_SKIN)
-    {
-      // average skin hue angle is 1.0 rad, hue range is [0.75 ; 1.25]
-      const float ref_hue = 1.f;
-      GET_WEIGHT;
-    }
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_FOLIAGE)
-    {
-      // average foliage hue angle is 2.23 rad, hue range is [1.94 ; 2.44]
-      const float ref_hue = 2.23f;
-      GET_WEIGHT;
-    }
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_SKY)
-    {
-      // average sky/water hue angle is -1.93 rad, hue range is [-1.64 ; -2.41]
-      const float ref_hue = -1.93f;
-      GET_WEIGHT;
-    }
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_AVG_DELTA_E)
-      w = sqrtf(sqrtf(1.f / g->delta_E_in[k]));
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_MAX_DELTA_E)
-      w = sqrtf(sqrtf(g->delta_E_in[k]));
-
-    // fill 3 rows of the y column vector
-    for(size_t c = 0; c < 3; c++) Y[k * 3 + c] = w * LMS_ref[c];
-
-    // fill line one of the A matrix
-    A[k * 3 * 9 + 0] = w * LMS_test[0];
-    A[k * 3 * 9 + 1] = w * LMS_test[1];
-    A[k * 3 * 9 + 2] = w * LMS_test[2];
-    A[k * 3 * 9 + 3] = 0.f;
-    A[k * 3 * 9 + 4] = 0.f;
-    A[k * 3 * 9 + 5] = 0.f;
-    A[k * 3 * 9 + 6] = 0.f;
-    A[k * 3 * 9 + 7] = 0.f;
-    A[k * 3 * 9 + 8] = 0.f;
-
-    // fill line two of the A matrix
-    A[k * 3 * 9 + 9 + 0] = 0.f;
-    A[k * 3 * 9 + 9 + 1] = 0.f;
-    A[k * 3 * 9 + 9 + 2] = 0.f;
-    A[k * 3 * 9 + 9 + 3] = w * LMS_test[0];
-    A[k * 3 * 9 + 9 + 4] = w * LMS_test[1];
-    A[k * 3 * 9 + 9 + 5] = w * LMS_test[2];
-    A[k * 3 * 9 + 9 + 6] = 0.f;
-    A[k * 3 * 9 + 9 + 7] = 0.f;
-    A[k * 3 * 9 + 9 + 8] = 0.f;
-
-    // fill line three of the A matrix
-    A[k * 3 * 9 + 18 + 0] = 0.f;
-    A[k * 3 * 9 + 18 + 1] = 0.f;
-    A[k * 3 * 9 + 18 + 2] = 0.f;
-    A[k * 3 * 9 + 18 + 3] = 0.f;
-    A[k * 3 * 9 + 18 + 4] = 0.f;
-    A[k * 3 * 9 + 18 + 5] = 0.f;
-    A[k * 3 * 9 + 18 + 6] = w * LMS_test[0];
-    A[k * 3 * 9 + 18 + 7] = w * LMS_test[1];
-    A[k * 3 * 9 + 18 + 8] = w * LMS_test[2];
-  }
-
-  pseudo_solve_gaussian(A, Y, g->checker->patches * 3, 9, TRUE);
-
-  // repack the matrix
-  repack_double3x3_to_3xSSE(Y, g->mix);
-
-  dt_free_align(Y);
-  dt_free_align(A);
-
-  // apply the matrix mix
+  // apply the 3x6 RPCC mix
   for(size_t k = 0; k < g->checker->patches; k++)
   {
     float *const sample = patches + k * 4;
@@ -2048,7 +2419,7 @@ static void _extract_color_checker(const float *const restrict in,
     for(size_t c = 0; c < 3; c++) temp[c] = sample[c];
 
     convert_any_XYZ_to_LMS(temp, LMS_test, kind);
-      dot_product(LMS_test, g->mix, temp);
+    _rpcc_apply_3x6(LMS_test, g->mix, g->mix_nl, has_nl, temp);
     convert_any_LMS_to_XYZ(temp, sample, kind);
   }
 
@@ -2074,18 +2445,35 @@ static void _extract_color_checker(const float *const restrict in,
     string = _("(invalid)");
 
   gchar *diagnostic;
-  if(post_mix_delta_E <= 1.2f)
+  if(!solved)
+    diagnostic = _("bad");
+  else if(loo_delta_E <= 1.2f)
     diagnostic = _("very good");
-  else if(post_mix_delta_E <= 2.3f)
+  else if(loo_delta_E <= 2.3f)
     diagnostic = _("good");
-  else if(post_mix_delta_E <= 3.4f)
+  else if(loo_delta_E <= 3.4f)
     diagnostic = _("passable");
   else
     diagnostic = _("bad");
 
-  g->profile_ready = TRUE;
+  g->profile_ready = solved;
 
   gchar *normalization = _normalization_text(&extraction_result);
+  gchar *loo_text = solved
+    ? g_strdup_printf(_("LOO ΔE: \tavg. %.2f; \tmax. %.2f"), loo_delta_E, loo_max_delta_E)
+    : g_strdup(_("LOO ΔE: \tN/A (solver failed)"));
+  gchar *nl_text = !solved
+    ? g_strdup(_("root-polynomial cross terms: none (solver failed)"))
+    : has_nl
+    ? g_strdup_printf(_("root-polynomial cross terms [λ=%.2g]:\n"
+                        "<tt>%+.4f \t%+.4f \t%+.4f\n"
+                        "%+.4f \t%+.4f \t%+.4f\n"
+                        "%+.4f \t%+.4f \t%+.4f</tt>"),
+                      best_lam,
+                      g->mix_nl[0][0], g->mix_nl[0][1], g->mix_nl[0][2],
+                      g->mix_nl[1][0], g->mix_nl[1][1], g->mix_nl[1][2],
+                      g->mix_nl[2][0], g->mix_nl[2][1], g->mix_nl[2][2])
+    : g_strdup(_("root-polynomial cross terms: none (3x3 fallback)"));
 
   // Update GUI label
   g_free(g->delta_E_label_text);
@@ -2093,23 +2481,29 @@ static void _extract_color_checker(const float *const restrict in,
       = g_strdup_printf(_("\n<b>Profile quality report: %s</b>\n"
                           "input ΔE: \tavg. %.2f ; \tmax. %.2f\n"
                           "WB ΔE: \tavg. %.2f; \tmax. %.2f\n"
-                          "output ΔE: \tavg. %.2f; \tmax. %.2f\n\n"
+                          "output ΔE: \tavg. %.2f; \tmax. %.2f\n"
+                          "%s\n\n"
                           "<b>Profile data</b>\n"
                           "illuminant:  \t%.0f K \t%s\n"
                           "matrix in adaptation space:\n"
                           "<tt>%+.4f \t%+.4f \t%+.4f\n"
                           "%+.4f \t%+.4f \t%+.4f\n"
-                          "%+.4f \t%+.4f \t%+.4f</tt>\n\n"
+                          "%+.4f \t%+.4f \t%+.4f</tt>\n"
+                          "%s\n\n"
                           "<b>Normalization values</b>\n%s"
                           ),
                         diagnostic, pre_wb_delta_E, pre_wb_max_delta_E,
                         post_wb_delta_E, post_wb_max_delta_E,
                         post_mix_delta_E, post_mix_max_delta_E,
+                        loo_text,
                         temperature, string,
                         g->mix[0][0], g->mix[0][1], g->mix[0][2],
                         g->mix[1][0], g->mix[1][1], g->mix[1][2],
                         g->mix[2][0], g->mix[2][1], g->mix[2][2],
+                        nl_text,
                         normalization);
+  g_free(loo_text);
+  g_free(nl_text);
   g_free(normalization);
 
   dt_free_align(patches);
@@ -2485,51 +2879,48 @@ void process(dt_iop_module_t *self,
   _get_pipe_illuminant(self, pipe, data, illuminant);
 
   // force loop unswitching in a controlled way
+#define CALL_LOOP_SWITCH(kind_val)                                                           \
+  do                                                                                         \
+  {                                                                                          \
+    if(data->has_nl)                                                                         \
+      _loop_switch(in, out, roi_out->width, roi_out->height, ch,                             \
+                   XYZ_to_RGB, RGB_to_XYZ, data->MIX, data->MIX_NL, TRUE,                    \
+                   illuminant, data->saturation, data->lightness, data->grey,                \
+                   data->p, data->gamut, data->clip, data->apply_grey,                       \
+                   (kind_val), data->version);                                               \
+    else                                                                                     \
+      _loop_switch(in, out, roi_out->width, roi_out->height, ch,                             \
+                   XYZ_to_RGB, RGB_to_XYZ, data->MIX, data->MIX_NL, FALSE,                   \
+                   illuminant, data->saturation, data->lightness, data->grey,                \
+                   data->p, data->gamut, data->clip, data->apply_grey,                       \
+                   (kind_val), data->version);                                               \
+  } while(0)
+
   switch(data->adaptation)
   {
     case DT_ADAPTATION_FULL_BRADFORD:
     {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_FULL_BRADFORD, data->version);
+      CALL_LOOP_SWITCH(DT_ADAPTATION_FULL_BRADFORD);
       break;
     }
     case DT_ADAPTATION_LINEAR_BRADFORD:
     {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_LINEAR_BRADFORD, data->version);
+      CALL_LOOP_SWITCH(DT_ADAPTATION_LINEAR_BRADFORD);
       break;
     }
     case DT_ADAPTATION_CAT16:
     {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_CAT16, data->version);
+      CALL_LOOP_SWITCH(DT_ADAPTATION_CAT16);
       break;
     }
     case DT_ADAPTATION_XYZ:
     {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_XYZ, data->version);
+      CALL_LOOP_SWITCH(DT_ADAPTATION_XYZ);
       break;
     }
     case DT_ADAPTATION_RGB:
     {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_RGB, data->version);
+      CALL_LOOP_SWITCH(DT_ADAPTATION_RGB);
       break;
     }
     case DT_ADAPTATION_LAST:
@@ -2538,6 +2929,7 @@ void process(dt_iop_module_t *self,
       break;
     }
   }
+#undef CALL_LOOP_SWITCH
 
   // run dE validation at output
   if(self->dev->gui_attached && g)
@@ -2587,14 +2979,18 @@ int process_cl(dt_iop_module_t *self,
     (devid, 12 * sizeof(float), (float*)work_profile->matrix_out);
   dt_colormatrix_t RGB_to_LMS = { { 0.0f, 0.0f, 0.0f, 0.0f } };
   dt_colormatrix_t MIX_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  _adaptation_matrices(d->adaptation, work_profile->matrix_in, d->MIX, RGB_to_LMS, MIX_to_XYZ);
+  dt_colormatrix_t MIX_NL_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+  _adaptation_matrices(d->adaptation, work_profile->matrix_in, d->MIX, d->MIX_NL, d->has_nl,
+                       RGB_to_LMS, MIX_to_XYZ, MIX_NL_to_XYZ);
   const cl_mem RGB_to_LMS_cl = dt_opencl_copy_host_to_device_constant
     (devid, 12 * sizeof(float), RGB_to_LMS);
   const cl_mem MIX_to_XYZ_cl = dt_opencl_copy_host_to_device_constant
     (devid, 12 * sizeof(float), MIX_to_XYZ);
+  const cl_mem MIX_NL_to_XYZ_cl = dt_opencl_copy_host_to_device_constant
+    (devid, 12 * sizeof(float), MIX_NL_to_XYZ);
 
   if(input_matrix_cl == NULL || output_matrix_cl == NULL
-     || RGB_to_LMS_cl == NULL || MIX_to_XYZ_cl == NULL)
+     || RGB_to_LMS_cl == NULL || MIX_to_XYZ_cl == NULL || MIX_NL_to_XYZ_cl == NULL)
     goto error;
   // select the right kernel for the current LMS space
   int kernel = gd->kernel_channelmixer_rgb_rgb;
@@ -2635,6 +3031,7 @@ int process_cl(dt_iop_module_t *self,
           CLARG(width), CLARG(height),
           CLARG(input_matrix_cl), CLARG(output_matrix_cl),
           CLARG(RGB_to_LMS_cl), CLARG(MIX_to_XYZ_cl),
+          CLARG(MIX_NL_to_XYZ_cl), CLARG(d->has_nl),
           CLARG(illuminant), CLARG(d->saturation),
           CLARG(d->lightness), CLARG(d->grey),
           CLARG(d->p), CLARG(d->gamut), CLARG(d->clip), CLARG(d->apply_grey),
@@ -2645,6 +3042,7 @@ error:
   dt_opencl_release_mem_object(output_matrix_cl);
   dt_opencl_release_mem_object(RGB_to_LMS_cl);
   dt_opencl_release_mem_object(MIX_to_XYZ_cl);
+  dt_opencl_release_mem_object(MIX_NL_to_XYZ_cl);
   return err;
 }
 
@@ -3263,6 +3661,13 @@ static void _commit_profile_callback(GtkWidget *widget,
   p->blue[1] = g->mix[2][1];
   p->blue[2] = g->mix[2][2];
 
+  for(int i = 0; i < 3; i++)
+  {
+    p->red_nl[i] = g->mix_nl[0][i];
+    p->green_nl[i] = g->mix_nl[1][i];
+    p->blue_nl[i] = g->mix_nl[2][i];
+  }
+
   dt_iop_gui_leave_critical_section(self);
 
   DT_ENTER_GUI_UPDATE();
@@ -3286,6 +3691,13 @@ static void _commit_profile_callback(GtkWidget *widget,
   dt_bauhaus_slider_set(g->scale_blue_R, p->blue[0]);
   dt_bauhaus_slider_set(g->scale_blue_G, p->blue[1]);
   dt_bauhaus_slider_set(g->scale_blue_B, p->blue[2]);
+
+  for(int i = 0; i < 3; i++)
+  {
+    dt_bauhaus_slider_set(g->scale_red_nl[i], p->red_nl[i]);
+    dt_bauhaus_slider_set(g->scale_green_nl[i], p->green_nl[i]);
+    dt_bauhaus_slider_set(g->scale_blue_nl[i], p->blue_nl[i]);
+  }
 
   DT_LEAVE_GUI_UPDATE();
 
@@ -3383,6 +3795,15 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   _set_trouble_messages(self);
 }
 
+static inline float _channel_row_norm(const gboolean normalize,
+                                      const float lin[CHANNEL_SIZE],
+                                      const float nl[CHANNEL_SIZE])
+{
+  if(!normalize) return 1.0f;
+  const float sum = lin[0] + lin[1] + lin[2] + nl[0] + nl[1] + nl[2];
+  return (fabsf(sum) < NORM_MIN) ? 1.0f : sum;
+}
+
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
@@ -3394,17 +3815,9 @@ void commit_params(dt_iop_module_t *self,
 
   d->version = p->version;
 
-  float norm_R = 1.0f;
-  if(p->normalize_R)
-    norm_R = p->red[0] + p->red[1] + p->red[2];
-
-  float norm_G = 1.0f;
-  if(p->normalize_G)
-    norm_G = p->green[0] + p->green[1] + p->green[2];
-
-  float norm_B = 1.0f;
-  if(p->normalize_B)
-    norm_B = p->blue[0] + p->blue[1] + p->blue[2];
+  const float norm_R = _channel_row_norm(p->normalize_R, p->red, p->red_nl);
+  const float norm_G = _channel_row_norm(p->normalize_G, p->green, p->green_nl);
+  const float norm_B = _channel_row_norm(p->normalize_B, p->blue, p->blue_nl);
 
   float norm_sat = 0.0f;
   if(p->normalize_sat)
@@ -3419,15 +3832,26 @@ void commit_params(dt_iop_module_t *self,
   if(!p->normalize_grey || norm_grey == 0.f)
     norm_grey = 1.f;
 
+  d->has_nl = FALSE;
   for(int i = 0; i < 3; i++)
   {
     d->MIX[0][i] = p->red[i] / norm_R;
     d->MIX[1][i] = p->green[i] / norm_G;
     d->MIX[2][i] = p->blue[i] / norm_B;
+    d->MIX_NL[0][i] = p->red_nl[i] / norm_R;
+    d->MIX_NL[1][i] = p->green_nl[i] / norm_G;
+    d->MIX_NL[2][i] = p->blue_nl[i] / norm_B;
+    if(d->MIX_NL[0][i] != 0.0f || d->MIX_NL[1][i] != 0.0f || d->MIX_NL[2][i] != 0.0f)
+      d->has_nl = TRUE;
     d->saturation[i] = -p->saturation[i] + norm_sat;
     d->lightness[i] = p->lightness[i] - norm_light;
     // = NaN if(norm_grey == 0.f) but we don't care since (d->apply_grey == FALSE)
     d->grey[i] = p->grey[i] / norm_grey;
+  }
+  for(int r = 0; r < 3; r++)
+  {
+    d->MIX[r][3] = 0.0f;
+    d->MIX_NL[r][3] = 0.0f;
   }
 
   if(p->version == CHANNELMIXERRGB_V_1)
@@ -3806,7 +4230,8 @@ static void _update_RGB_colors(dt_iop_module_t *self,
                                const float g,
                                const float b,
                                const gboolean normalize,
-                               const float *a,
+                               const float a[CHANNEL_SIZE],
+                               const float nl[CHANNEL_SIZE],
                                GtkWidget *w_r,
                                GtkWidget *w_g,
                                GtkWidget *w_b)
@@ -3818,26 +4243,31 @@ static void _update_RGB_colors(dt_iop_module_t *self,
 
   // scale params if needed
   dt_aligned_pixel_t RGB = { a[0], a[1], a[2] };
+  float nl_sum = nl[0] + nl[1] + nl[2];
 
   if(normalize)
   {
-    const float sum = RGB[0] + RGB[1] + RGB[2];
-    if(sum != 0.0f)
-      for_three_channels(c) RGB[c] /= sum;
+    const float norm = _channel_row_norm(TRUE, a, nl);
+    for_three_channels(c) RGB[c] /= norm;
+    nl_sum /= norm;
   }
+
+  const float soft_min = dt_bauhaus_slider_get_soft_min(w_r);
+  const float soft_max = dt_bauhaus_slider_get_soft_max(w_r);
+  const float hard_min = dt_bauhaus_slider_get_hard_min(w_r);
+  const float hard_max = dt_bauhaus_slider_get_hard_max(w_r);
+  const float soft_range = soft_max - soft_min;
+  const float hard_range = hard_max - hard_min;
 
   for(int i = 0; i < DT_BAUHAUS_SLIDER_MAX_STOPS; i++)
   {
-    const float stop = ((float)i / (float)(DT_BAUHAUS_SLIDER_MAX_STOPS - 1));
-    // Use the hard bounds of the sliders; drawing will take into
-    // account the possible soft rescaling
-    const float range_x = COLOR_MAX - COLOR_MIN;
+    const float t = (float)i / (float)(DT_BAUHAUS_SLIDER_MAX_STOPS - 1);
+    const float x = soft_min + t * soft_range;
+    const float stop = (x - hard_min) / hard_range;
 
-    const float x = COLOR_MIN + stop * range_x;
-
-    _update_RGB_slider_stop(p, work_profile, w_r, stop, x      + RGB[1] + RGB[2], r, g, b);
-    _update_RGB_slider_stop(p, work_profile, w_g, stop, RGB[0] + x      + RGB[2], r, g, b);
-    _update_RGB_slider_stop(p, work_profile, w_b, stop, RGB[0] + RGB[1] + x     , r, g, b);
+    _update_RGB_slider_stop(p, work_profile, w_r, stop, x      + RGB[1] + RGB[2] + nl_sum, r, g, b);
+    _update_RGB_slider_stop(p, work_profile, w_g, stop, RGB[0] + x      + RGB[2] + nl_sum, r, g, b);
+    _update_RGB_slider_stop(p, work_profile, w_b, stop, RGB[0] + RGB[1] + x      + nl_sum, r, g, b);
   }
 
   gtk_widget_queue_draw(w_r);
@@ -4187,6 +4617,7 @@ void gui_update(dt_iop_module_t *self)
   g->last_bb_temperature = d->temperature;
 
   dt_gui_hide_collapsible_section(&g->cs);
+  dt_gui_update_collapsible_section(&g->cs_rpcc);
   dt_gui_collapsible_section_set_label(&g->csspot, _area_mapping_section_text(g));
   dt_gui_update_collapsible_section(&g->csspot);
 
@@ -4510,25 +4941,34 @@ void gui_changed(dt_iop_module_t *self,
      || w == g->scale_red_R
      || w == g->scale_red_G
      || w == g->scale_red_B
+     || w == g->scale_red_nl[0]
+     || w == g->scale_red_nl[1]
+     || w == g->scale_red_nl[2]
      || w == g->normalize_R)
     _update_RGB_colors(self, 1, 0, 0, p->normalize_R,
-                       p->red, g->scale_red_R, g->scale_red_G, g->scale_red_B);
+                       p->red, p->red_nl, g->scale_red_R, g->scale_red_G, g->scale_red_B);
 
   if(!w || w == g->adaptation
      || w == g->scale_green_R
      || w == g->scale_green_G
      || w == g->scale_green_B
+     || w == g->scale_green_nl[0]
+     || w == g->scale_green_nl[1]
+     || w == g->scale_green_nl[2]
      || w == g->normalize_G)
     _update_RGB_colors(self, 0, 1, 0, p->normalize_G,
-                       p->green, g->scale_green_R, g->scale_green_G, g->scale_green_B);
+                       p->green, p->green_nl, g->scale_green_R, g->scale_green_G, g->scale_green_B);
 
   if(!w || w == g->adaptation
      || w == g->scale_blue_R
      || w == g->scale_blue_G
      || w == g->scale_blue_B
+     || w == g->scale_blue_nl[0]
+     || w == g->scale_blue_nl[1]
+     || w == g->scale_blue_nl[2]
      || w == g->normalize_B)
     _update_RGB_colors(self, 0, 0, 1, p->normalize_B,
-                       p->blue, g->scale_blue_R, g->scale_blue_G, g->scale_blue_B);
+                       p->blue, p->blue_nl, g->scale_blue_R, g->scale_blue_G, g->scale_blue_B);
 
   // if grey channel is used and norm = 0 and normalization = ON, we
   // are going to have a division by zero in commit_param, we avoid
@@ -4590,24 +5030,23 @@ static void _auto_set_illuminant(dt_iop_module_t *self,
 
   // build the channel mixing matrix - keep in synch with commit_params()
   dt_colormatrix_t MIX = { { 0.f } };
+  dt_colormatrix_t MIX_NL = { { 0.f } };
 
-  float norm_R = 1.0f;
-  if(p->normalize_R)
-    norm_R = MAX(NORM_MIN, p->red[0] + p->red[1] + p->red[2]);
+  const float norm_R = _channel_row_norm(p->normalize_R, p->red, p->red_nl);
+  const float norm_G = _channel_row_norm(p->normalize_G, p->green, p->green_nl);
+  const float norm_B = _channel_row_norm(p->normalize_B, p->blue, p->blue_nl);
 
-  float norm_G = 1.0f;
-  if(p->normalize_G)
-    norm_G = MAX(NORM_MIN, p->green[0] + p->green[1] + p->green[2]);
-
-  float norm_B = 1.0f;
-  if(p->normalize_B)
-    norm_B = MAX(NORM_MIN, p->blue[0] + p->blue[1] + p->blue[2]);
-
+  gboolean has_nl = FALSE;
   for_three_channels(i)
   {
     MIX[0][i] = p->red[i] / norm_R;
     MIX[1][i] = p->green[i] / norm_G;
     MIX[2][i] = p->blue[i] / norm_B;
+    MIX_NL[0][i] = p->red_nl[i] / norm_R;
+    MIX_NL[1][i] = p->green_nl[i] / norm_G;
+    MIX_NL[2][i] = p->blue_nl[i] / norm_B;
+    if(MIX_NL[0][i] != 0.0f || MIX_NL[1][i] != 0.0f || MIX_NL[2][i] != 0.0f)
+      has_nl = TRUE;
   }
 
   if(mode == DT_SPOT_MODE_MEASURE)
@@ -4656,7 +5095,7 @@ static void _auto_set_illuminant(dt_iop_module_t *self,
       dt_aligned_pixel_t LMS_output = { 0.f };
       convert_any_XYZ_to_LMS(XYZ_output, LMS_output, adaptation);
       dt_aligned_pixel_t temp = { 0.f };
-      dot_product(LMS_output, MIX, temp);
+      _rpcc_apply_3x6(LMS_output, MIX, MIX_NL, has_nl, temp);
       convert_any_LMS_to_XYZ(temp, XYZ_output, adaptation);
     }
 
@@ -4733,6 +5172,98 @@ static void _auto_set_illuminant(dt_iop_module_t *self,
       // So we get the expected target color after the CAT
       dt_aligned_pixel_t temp = { 0.0f };
       dot_product(LMS_target, MIX_INV, temp);
+
+      if(has_nl)
+      {
+        // refine linear inverse seed with damped Newton iterations on 3x6 RPCC
+        dt_aligned_pixel_t x = { temp[0], temp[1], temp[2], 0.0f };
+        dt_aligned_pixel_t fx = { 0.0f };
+        _rpcc_apply_3x6(x, MIX, MIX_NL, TRUE, fx);
+        double best_res2 = 0.0;
+        for(int c = 0; c < 3; c++)
+        {
+          const double d_c = (double)fx[c] - (double)LMS_target[c];
+          best_res2 += d_c * d_c;
+        }
+        for(int iter = 0; iter < 16 && best_res2 > 1e-10; iter++)
+        {
+          const double x0 = x[0] > 1e-8f ? (double)x[0] : 0.0;
+          const double x1 = x[1] > 1e-8f ? (double)x[1] : 0.0;
+          const double x2 = x[2] > 1e-8f ? (double)x[2] : 0.0;
+          double dphi[3][3] = { { 0.0 } };
+          if(x0 > 0.0 && x1 > 0.0)
+          {
+            dphi[0][0] = 0.5 * sqrt(x1 / x0);
+            dphi[0][1] = 0.5 * sqrt(x0 / x1);
+          }
+          if(x1 > 0.0 && x2 > 0.0)
+          {
+            dphi[1][1] = 0.5 * sqrt(x2 / x1);
+            dphi[1][2] = 0.5 * sqrt(x1 / x2);
+          }
+          if(x0 > 0.0 && x2 > 0.0)
+          {
+            dphi[2][0] = 0.5 * sqrt(x2 / x0);
+            dphi[2][2] = 0.5 * sqrt(x0 / x2);
+          }
+
+          double J[9], J_inv[9];
+          double j_scale = 0.0;
+          for(int r = 0; r < 3; r++)
+            for(int c = 0; c < 3; c++)
+            {
+              const double val = (double)MIX[r][c]
+                                 + (double)MIX_NL[r][0] * dphi[0][c]
+                                 + (double)MIX_NL[r][1] * dphi[1][c]
+                                 + (double)MIX_NL[r][2] * dphi[2][c];
+              J[r * 3 + c] = val;
+              j_scale = fmax(j_scale, fabs(val));
+            }
+          if(!_invert_small_matrix(J, J_inv, 3, fmax(1e-18, 1e-12 * j_scale))) break;
+
+          double dx[3] = { 0.0 };
+          for(int r = 0; r < 3; r++)
+            for(int c = 0; c < 3; c++)
+              dx[r] -= J_inv[r * 3 + c] * ((double)fx[c] - (double)LMS_target[c]);
+
+          gboolean accepted = FALSE;
+          for(double alpha = 1.0; alpha >= 1.0 / 64.0; alpha *= 0.5)
+          {
+            dt_aligned_pixel_t x_try = {
+              (float)((double)x[0] + alpha * dx[0]),
+              (float)((double)x[1] + alpha * dx[1]),
+              (float)((double)x[2] + alpha * dx[2]),
+              0.0f
+            };
+            dt_aligned_pixel_t fx_try = { 0.0f };
+            _rpcc_apply_3x6(x_try, MIX, MIX_NL, TRUE, fx_try);
+            double res2_try = 0.0;
+            for(int c = 0; c < 3; c++)
+            {
+              const double d_c = (double)fx_try[c] - (double)LMS_target[c];
+              res2_try += d_c * d_c;
+            }
+            if(res2_try < best_res2)
+            {
+              for(int c = 0; c < 3; c++)
+              {
+                x[c] = x_try[c];
+                fx[c] = fx_try[c];
+              }
+              best_res2 = res2_try;
+              accepted = TRUE;
+              break;
+            }
+          }
+          if(!accepted) break;
+        }
+        double target_norm2 = 0.0;
+        for(int c = 0; c < 3; c++)
+          target_norm2 += (double)LMS_target[c] * (double)LMS_target[c];
+        if(best_res2 > 1e-6 * fmax(1.0, target_norm2))
+          dt_print(DT_DEBUG_PARAMS, "[channelmixerrgb] RPCC Newton inversion did not converge (res2=%g)", best_res2);
+        for(int c = 0; c < 3; c++) temp[c] = x[c];
+      }
 
       //fprintf(stdout, "LMS before channel mixer inversion : \t%f \t%f \t%f\n", LMS_target[0], LMS_target[1], LMS_target[2]);
       //fprintf(stdout, "LMS after channel mixer inversion : \t%f \t%f \t%f\n", temp[0], temp[1], temp[2]);
@@ -5057,9 +5588,9 @@ void gui_init(dt_iop_module_t *self)
   g->normalize_##short = dt_bauhaus_toggle_from_params                           \
                (DT_IOP_SECTION_FOR_PARAMS(self, section), "normalize_" #short);
 
-  NOTEBOOK_PAGE(red, R, N_("R"), N_("output R"), N_("red"), FALSE, FALSE, 0.0, 0.0)
-  NOTEBOOK_PAGE(green, G, N_("G"), N_("output G"), N_("green"), FALSE, FALSE, 0.0, 0.0)
-  NOTEBOOK_PAGE(blue, B, N_("B"), N_("output B"), N_("blue"), FALSE, FALSE, 0.0, 0.0)
+  NOTEBOOK_PAGE(red, R, N_("R"), N_("output R"), N_("red"), FALSE, TRUE, -2.0, 2.0)
+  NOTEBOOK_PAGE(green, G, N_("G"), N_("output G"), N_("green"), FALSE, TRUE, -2.0, 2.0)
+  NOTEBOOK_PAGE(blue, B, N_("B"), N_("output B"), N_("blue"), FALSE, TRUE, -2.0, 2.0)
   NOTEBOOK_PAGE(saturation, sat,
                 N_("colorfulness"), N_("output colorfulness"), N_("colorfulness"),
                 FALSE, TRUE, -1.0, 1.0)
@@ -5168,6 +5699,44 @@ void gui_init(dt_iop_module_t *self)
                  g->label_delta_E, dt_gui_hbox(dt_gui_align_right(g->button_validate),
                  g->button_profile, g->button_commit));
 
+  dt_gui_new_collapsible_section
+    (&g->cs_rpcc,
+     "plugins/darkroom/channelmixerrgb/expand_rpcc",
+     _("root-polynomial cross terms"),
+     g->cs.container,
+     DT_ACTION(self));
+
+  GtkWidget *const saved_widget = self->widget;
+  self->widget = GTK_WIDGET(g->cs_rpcc.container);
+
+  static const struct
+  {
+    const char *params[3];
+    const char *labels[3];
+  } nl_rows[3] = {
+    { { "red_nl[0]", "red_nl[1]", "red_nl[2]" },
+      { N_("red √RG"), N_("red √GB"), N_("red √RB") } },
+    { { "green_nl[0]", "green_nl[1]", "green_nl[2]" },
+      { N_("green √RG"), N_("green √GB"), N_("green √RB") } },
+    { { "blue_nl[0]", "blue_nl[1]", "blue_nl[2]" },
+      { N_("blue √RG"), N_("blue √GB"), N_("blue √RB") } },
+  };
+  GtkWidget **const nl_widgets[3] = { g->scale_red_nl, g->scale_green_nl, g->scale_blue_nl };
+
+  for(int r = 0; r < 3; r++)
+  {
+    for(int c = 0; c < 3; c++)
+    {
+      GtkWidget *const slider = dt_bauhaus_slider_from_params(self, nl_rows[r].params[c]);
+      dt_bauhaus_slider_set_digits(slider, 3);
+      dt_bauhaus_slider_set_soft_range(slider, -1.0f, 1.0f);
+      dt_bauhaus_widget_set_label(slider, N_("calibrate"), nl_rows[r].labels[c]);
+      nl_widgets[r][c] = slider;
+    }
+  }
+
+  self->widget = saved_widget;
+
   DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_ACTIVE_IMAGES_CHANGE,
                             _dt_active_images_callback, g);
 
@@ -5197,6 +5766,7 @@ void gui_cleanup(dt_iop_module_t *self)
   }
 
   g_free(g->delta_E_label_text);
+  g_free(g->cs_rpcc.confname);
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
