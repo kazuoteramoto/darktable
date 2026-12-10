@@ -1985,6 +1985,61 @@ static gboolean _invert_with_jitter(const double *const A,
   return _invert_small_matrix(reg, A_inv, n, pivot_tol);
 }
 
+static gboolean _rpcc_preserves_orientation(const double beta[3][6],
+                                            const dt_adaptation_t kind)
+{
+  // D50 white plus D50-adapted sRGB and Rec.2020 primaries in XYZ
+  static const dt_aligned_pixel_t ref_xyz[7] = {
+    { 0.9642000f, 1.0000000f,  0.8249000f, 0.0f },
+    { 0.4360747f, 0.2225045f,  0.0139322f, 0.0f },
+    { 0.3850649f, 0.7168786f,  0.0971045f, 0.0f },
+    { 0.1430804f, 0.0606169f,  0.7141733f, 0.0f },
+    { 0.6734590f, 0.2790330f, -0.0019310f, 0.0f },
+    { 0.1656610f, 0.6753380f,  0.0299790f, 0.0f },
+    { 0.1251000f, 0.0456280f,  0.7971620f, 0.0f },
+  };
+
+  for(int p = 0; p < 7; p++)
+  {
+    dt_aligned_pixel_t c_lms = { 0.0f };
+    convert_any_XYZ_to_LMS(ref_xyz[p], c_lms, kind);
+    const double c0 = c_lms[0] > 1e-8f ? (double)c_lms[0] : 0.0;
+    const double c1 = c_lms[1] > 1e-8f ? (double)c_lms[1] : 0.0;
+    const double c2 = c_lms[2] > 1e-8f ? (double)c_lms[2] : 0.0;
+
+    double dphi[3][3] = { { 0.0 } };
+    if(c0 > 0.0 && c1 > 0.0)
+    {
+      dphi[0][0] = 0.5 * sqrt(c1 / c0);
+      dphi[0][1] = 0.5 * sqrt(c0 / c1);
+    }
+    if(c1 > 0.0 && c2 > 0.0)
+    {
+      dphi[1][1] = 0.5 * sqrt(c2 / c1);
+      dphi[1][2] = 0.5 * sqrt(c1 / c2);
+    }
+    if(c0 > 0.0 && c2 > 0.0)
+    {
+      dphi[2][0] = 0.5 * sqrt(c2 / c0);
+      dphi[2][2] = 0.5 * sqrt(c0 / c2);
+    }
+
+    double J[3][3];
+    for(int r = 0; r < 3; r++)
+      for(int c = 0; c < 3; c++)
+        J[r][c] = beta[r][c]
+                  + beta[r][3] * dphi[0][c]
+                  + beta[r][4] * dphi[1][c]
+                  + beta[r][5] * dphi[2][c];
+
+    const double det = J[0][0] * (J[1][1] * J[2][2] - J[1][2] * J[2][1])
+                     - J[0][1] * (J[1][0] * J[2][2] - J[1][2] * J[2][0])
+                     + J[0][2] * (J[1][0] * J[2][1] - J[1][1] * J[2][0]);
+    if(!(det > 0.0)) return FALSE;
+  }
+  return TRUE;
+}
+
 static gboolean _solve_rpcc_loo(const float *const restrict patches,
                                 const dt_color_checker_t *const checker,
                                 const dt_solving_strategy_t optimization,
@@ -2163,6 +2218,8 @@ static gboolean _solve_rpcc_loo(const float *const restrict patches,
       }
     }
     if(!in_bounds) continue;
+    // reject nonlinear candidates that fold orientation at display primaries
+    if(dim == 6 && !_rpcc_preserves_orientation(beta, kind)) continue;
 
     double weighted_sum = 0.0;
     float avg_de = 0.f;
@@ -2237,9 +2294,14 @@ static gboolean _solve_rpcc_loo(const float *const restrict patches,
 
     if(!candidate_valid) continue;
 
+    // hue-focused modes concentrate weight on a few patches, so score lambda
+    // with unweighted LOO to prevent off-hue blowup while keeping hue-weighted fits
+    const gboolean hue_mode = (optimization == DT_SOLVE_OPTIMIZE_SKIN
+                               || optimization == DT_SOLVE_OPTIMIZE_FOLIAGE
+                               || optimization == DT_SOLVE_OPTIMIZE_SKY);
     const double score = (optimization == DT_SOLVE_OPTIMIZE_MAX_DELTA_E)
                          ? (double)max_de
-                         : (weighted_sum / w_sum);
+                         : (hue_mode ? (double)avg_de : (weighted_sum / w_sum));
     if(score < best_score - 1e-12)
     {
       found = TRUE;
@@ -3806,7 +3868,8 @@ static inline float _channel_row_norm(const gboolean normalize,
 {
   if(!normalize) return 1.0f;
   const float sum = lin[0] + lin[1] + lin[2] + nl[0] + nl[1] + nl[2];
-  return (fabsf(sum) < NORM_MIN) ? 1.0f : sum;
+  // avoid division blowup or channel sign inversion when terms cancel or go negative
+  return (sum <= NORM_MIN) ? 1.0f : sum;
 }
 
 void commit_params(dt_iop_module_t *self,
