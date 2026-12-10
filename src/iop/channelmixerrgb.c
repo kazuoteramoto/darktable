@@ -2102,9 +2102,14 @@ static gboolean _solve_rpcc_loo(const float *const restrict patches,
   const double scale_ref = fmax(1e-12, trace_g / 6.0);
   if(w_sum < 1e-12) w_sum = 1.0;
 
+  // dimensionless ridge grid for the nonlinear columns, ordered from strongest
+  // regularization (-1.0 = pure 3x3 fallback) down to a 1e-4 floor: in LMS
+  // space L, M, and sqrt(LM) are nearly collinear across chart patches, so
+  // smaller lambdas produce large canceling linear/cross terms that overshoot
+  // outside the chart gamut
   static const double lam_grid[] = {
     -1.0, 10.0, 3.0, 1.0, 3e-1, 1e-1, 3e-2, 1e-2,
-    3e-3, 1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 1e-6, 0.0
+    3e-3, 1e-3, 3e-4, 1e-4
   };
   // in DT_ADAPTATION_RGB, patch fitting uses XYZ pass-through while the pixel
   // loop operates in pipeline RGB; root cross terms are not basis-invariant
