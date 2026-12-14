@@ -2157,14 +2157,13 @@ static gboolean _solve_rpcc_loo(const float *const restrict patches,
   const double scale_ref = fmax(1e-12, trace_g / 6.0);
   if(w_sum < 1e-12) w_sum = 1.0;
 
-  // dimensionless ridge grid for the nonlinear columns, ordered from strongest
-  // regularization (-1.0 = pure 3x3 fallback) down to a 1e-4 floor: in LMS
-  // space L, M, and sqrt(LM) are nearly collinear across chart patches, so
-  // smaller lambdas produce large canceling linear/cross terms that overshoot
-  // outside the chart gamut
+  // dimensionless ridge grid for the nonlinear columns, scaled per column by
+  // its Schur-complement residual variance orthogonal to [L, M, S] so heavily
+  // overlapping spaces such as CAT16 regularize all three cross terms evenly;
+  // ordered from pure 3x3 fallback (-1.0) and heavy shrinkage (100.0) down to
+  // a 1e-2 floor (~99% of OLS per orthogonalized column)
   static const double lam_grid[] = {
-    -1.0, 10.0, 3.0, 1.0, 3e-1, 1e-1, 3e-2, 1e-2,
-    3e-3, 1e-3, 3e-4, 1e-4
+    -1.0, 100.0, 30.0, 10.0, 3.0, 1.0, 3e-1, 1e-1, 3e-2, 1e-2
   };
   // in DT_ADAPTATION_RGB, patch fitting uses XYZ pass-through while the pixel
   // loop operates in pipeline RGB; root cross terms are not basis-invariant
@@ -2179,12 +2178,14 @@ static gboolean _solve_rpcc_loo(const float *const restrict patches,
   best_beta[0][0] = best_beta[1][1] = best_beta[2][2] = 1.0;
   float best_avg = FLT_MAX;
   float best_max = FLT_MAX;
+  double schur_diag[3] = { scale_ref, scale_ref, scale_ref };
+  gboolean has_schur = FALSE;
 
   for(int cidx = 0; cidx < n_cands; cidx++)
   {
     const double lam = lam_grid[cidx];
     const int dim = (lam < 0.0) ? 3 : 6;
-    const double lam_scaled = (lam < 0.0) ? 0.0 : lam * scale_ref;
+    if(dim == 6 && !has_schur) break;
 
     double A_reg[36] = { 0.0 };
     for(int i = 0; i < dim; i++)
@@ -2192,12 +2193,35 @@ static gboolean _solve_rpcc_loo(const float *const restrict patches,
         A_reg[i * dim + j] = G[i * 6 + j];
     if(dim == 6)
     {
-      for(int i = 3; i < 6; i++)
-        A_reg[i * 6 + i] += lam_scaled;
+      for(int j = 0; j < 3; j++)
+        A_reg[(3 + j) * 6 + (3 + j)] += lam * schur_diag[j];
     }
 
     double A_inv[36];
-    if(!_invert_with_jitter(A_reg, A_inv, dim, scale_ref)) continue;
+    if(dim == 3)
+    {
+      const double pivot_tol = 1e-12 * scale_ref;
+      if(_invert_small_matrix(A_reg, A_inv, 3, pivot_tol))
+      {
+        for(int j = 0; j < 3; j++)
+        {
+          double quad = 0.0;
+          for(int a = 0; a < 3; a++)
+            for(int b = 0; b < 3; b++)
+              quad += G[(3 + j) * 6 + a] * A_inv[a * 3 + b] * G[b * 6 + (3 + j)];
+          schur_diag[j] = fmax(G[(3 + j) * 6 + (3 + j)] - quad, 1e-12 * scale_ref);
+        }
+        has_schur = TRUE;
+      }
+      else if(!_invert_with_jitter(A_reg, A_inv, 3, scale_ref))
+      {
+        continue;
+      }
+    }
+    else if(!_invert_with_jitter(A_reg, A_inv, 6, scale_ref))
+    {
+      continue;
+    }
 
     double beta[3][6] = { { 0.0 } };
     for(int ch = 0; ch < 3; ch++)
